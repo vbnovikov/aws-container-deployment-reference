@@ -14,6 +14,8 @@ aws_region="${AWS_REGION:-ca-central-1}"
 [[ -n "${image_tag}" ]] || fail "image tag is required"
 
 if [[ "${repository_name}" =~ [[:space:]] || "${image_tag}" =~ [[:space:]] ]]; then
+  # These values become AWS CLI arguments and deployment metadata, so fail fast
+  # on newline or whitespace injection.
   fail "repository name and image tag must not contain whitespace"
 fi
 
@@ -22,6 +24,8 @@ if [[ ! "${image_tag}" =~ ^[A-Za-z0-9_.-]{1,128}$ ]]; then
 fi
 
 digest="$(
+  # ECR is the source of truth for the manifest digest; the workflow does not
+  # derive or trust a digest from local Docker output.
   aws ecr describe-images \
     --repository-name "${repository_name}" \
     --image-ids "imageTag=${image_tag}" \

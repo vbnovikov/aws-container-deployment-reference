@@ -12,6 +12,8 @@ require_command() {
 }
 
 if [[ "${EUID}" -ne 0 ]]; then
+  # Root ownership keeps release metadata and rendered secrets out of the
+  # default unprivileged user boundary on the host.
   fail "must run as root because Docker, deployment files, and runtime env files are root-owned"
 fi
 
@@ -38,15 +40,20 @@ image_ref="${1:-${APP_IMAGE:-}}"
 [[ -x "${render_env_script}" ]] || fail "missing executable render script at ${render_env_script}"
 
 if [[ "${image_ref}" =~ [[:space:]] ]]; then
+  # Reject whitespace and newlines before the value is written into env files or
+  # passed to Docker commands.
   fail "image reference must not contain whitespace"
 fi
 
 if [[ ! "${image_ref}" =~ ^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[a-f0-9]{64}$ ]]; then
+  # Tags are mutable release names; this host accepts only immutable manifests.
   fail "image reference must be a digest-pinned ECR reference"
 fi
 
 expected_prefix="${aws_account_id}.dkr.ecr.${aws_region}.amazonaws.com/${ecr_repository}@sha256:"
 if [[ "${image_ref}" != "${expected_prefix}"* ]]; then
+  # Prevent a compromised or misconfigured workflow from pointing this host at
+  # an unexpected account, region, or repository.
   fail "image reference must target ${aws_account_id}.dkr.ecr.${aws_region}.amazonaws.com/${ecr_repository}"
 fi
 
@@ -64,6 +71,7 @@ write_release_env() {
     echo "CADDY_DOMAIN=${caddy_domain}"
   } > "${tmp_file}"
 
+  # Atomic replacement avoids Compose reading a partially written release file.
   chown root:root "${tmp_file}"
   chmod 0640 "${tmp_file}"
   mv "${tmp_file}" "${release_env_file}"
@@ -88,6 +96,8 @@ wait_for_health() {
       fi
 
       if [[ "${status}" == "unhealthy" || "${status}" == "exited" || "${status}" == "dead" ]]; then
+        # Stop early on terminal failures so logs point to the first bad release
+        # attempt instead of waiting for the full timeout.
         break
       fi
     fi
@@ -106,9 +116,13 @@ AWS_REGION="${aws_region}" SSM_PREFIX="${ssm_prefix}" "${render_env_script}" "${
 write_release_env
 
 registry="${image_ref%%/*}"
+# The instance role supplies the ECR password at deploy time; no registry secret
+# is stored on disk or in the GitHub workflow.
 aws ecr get-login-password --region "${aws_region}" \
   | docker login --username AWS --password-stdin "${registry}" >/dev/null
 
+# Validate the fully rendered Compose model before pulling or replacing the
+# running service.
 docker compose --env-file "${release_env_file}" -f "${compose_file}" config >/dev/null
 docker compose --env-file "${release_env_file}" -f "${compose_file}" pull
 docker compose --env-file "${release_env_file}" -f "${compose_file}" up -d --remove-orphans

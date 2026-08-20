@@ -4,6 +4,8 @@ on:
   workflow_dispatch:
 
 permissions:
+  # The runner can read source and request an OIDC token, but it never receives
+  # long-lived AWS keys from repository secrets.
   contents: read
   id-token: write
 
@@ -24,6 +26,8 @@ jobs:
       - name: Require main branch
         run: |
           set -euo pipefail
+          # Mirrors the IAM trust policy so accidental manual runs fail before
+          # any AWS calls are attempted.
           if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
             echo "Deployments are restricted to the main branch" >&2
             exit 1
@@ -39,6 +43,8 @@ jobs:
           role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
 
       - name: Verify AWS identity
+        # Print the assumed role context early; it makes wrong-account failures
+        # obvious in workflow logs.
         run: aws sts get-caller-identity
 
       - name: Log in to Amazon ECR
@@ -48,6 +54,8 @@ jobs:
         id: image_exists
         run: |
           set -euo pipefail
+          # ECR tags are immutable, so an existing Git SHA image can be reused
+          # safely instead of rebuilt.
           if aws ecr describe-images \
             --repository-name "${ECR_REPOSITORY}" \
             --image-ids "imageTag=${GITHUB_SHA}" \
@@ -62,6 +70,8 @@ jobs:
         run: |
           set -euo pipefail
           image_tag="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${GITHUB_SHA}"
+          # --pull avoids building a new release on top of a stale local base
+          # layer from the hosted runner cache.
           docker build --pull -t "${image_tag}" ./app
           docker push "${image_tag}"
 
@@ -69,6 +79,8 @@ jobs:
         id: image
         run: |
           set -euo pipefail
+          # The host deploys only the resolved digest. Tags are build labels,
+          # not release identifiers.
           digest="$(AWS_REGION="${AWS_REGION}" scripts/resolve-ecr-image.sh "${ECR_REPOSITORY}" "${GITHUB_SHA}")"
           image_ref="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}@${digest}"
 
@@ -86,6 +98,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          # The workflow sends a self-contained deployment bundle to the host so
+          # the EC2 instance does not need GitHub credentials or repository SSH.
           for file in deploy/compose.yml deploy/Caddyfile deploy/deploy-app.sh deploy/render-env.sh; do
             [[ -f "${file}" ]] || {
               echo "Missing deployment artifact: ${file}" >&2
@@ -112,6 +126,8 @@ jobs:
               '[
                 "set -euo pipefail",
                 "install -d -m 0755 -o root -g root /opt/demo-app /opt/demo-app/deploy /opt/demo-app/releases",
+                # Base64 keeps multi-line deployment files intact inside the
+                # JSON SSM command payload.
                 ("printf %s " + ($compose | @sh) + " | base64 -d > /opt/demo-app/deploy/compose.yml"),
                 ("printf %s " + ($caddy | @sh) + " | base64 -d > /opt/demo-app/deploy/Caddyfile"),
                 ("printf %s " + ($deploy | @sh) + " | base64 -d > /opt/demo-app/deploy/deploy-app.sh"),
@@ -151,6 +167,8 @@ jobs:
           deadline=$((SECONDS + 900))
           status="Pending"
 
+          # Polling makes the workflow verdict match the host-side result
+          # instead of only confirming that SSM accepted the command.
           while (( SECONDS < deadline )); do
             status="$(
               aws ssm list-command-invocations \

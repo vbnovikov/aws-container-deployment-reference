@@ -52,6 +52,7 @@ variable "ssm_parameter_prefix" {
   default     = "/demo/production/app/"
 
   validation {
+    # Absolute paths prevent accidental reads from a caller-relative namespace.
     condition     = startswith(var.ssm_parameter_prefix, "/")
     error_message = "ssm_parameter_prefix must begin with a slash."
   }
@@ -70,7 +71,9 @@ variable "subnet_id" {
 variable "allowed_http_cidrs" {
   description = "CIDR ranges allowed to reach HTTP and HTTPS on the reverse proxy."
   type        = list(string)
-  default     = ["0.0.0.0/0"]
+  # Public ingress is acceptable for this internet-facing example; restrict this
+  # list when fronting the host with a CDN, VPN, or corporate allowlist.
+  default = ["0.0.0.0/0"]
 }
 
 variable "instance_type" {

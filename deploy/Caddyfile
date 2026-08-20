@@ -1,4 +1,6 @@
 {
+	# Caddy handles ACME issuance/renewal here; no certificates are committed to
+	# the repository or provisioned through the deploy workflow.
 	auto_https on
 }
 
@@ -6,9 +8,12 @@
 	encode zstd gzip
 
 	header {
+		# Minimal safe response headers for a reference proxy without implying a
+		# full application security header policy.
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin
 	}
 
+	# The app is reachable only by service name on the Compose network.
 	reverse_proxy app:3000
 }

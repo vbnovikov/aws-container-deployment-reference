@@ -2,12 +2,18 @@ name: demo-app
 
 services:
   app:
+    # Deployment script validates this is digest-pinned before Compose sees it.
     image: ${APP_IMAGE:?APP_IMAGE must be set to a digest-pinned ECR image reference}
     restart: unless-stopped
+    # Secrets are rendered on the host from SSM Parameter Store, not baked into
+    # the image or passed through GitHub Actions.
     env_file:
       - ${RUNTIME_ENV_FILE:?RUNTIME_ENV_FILE must point to the rendered runtime env file}
+    # Keep the application off host ports; only Caddy reaches it on the private
+    # Compose network.
     expose:
       - "3000"
+    # The demo app does not need to write to its image filesystem.
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
@@ -27,17 +33,21 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    # Only the reverse proxy is published on the host network.
     ports:
       - "80:80"
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Persist ACME account data and certificates across container restarts.
       - caddy_data:/data
       - caddy_config:/config
     environment:
       CADDY_DOMAIN: ${CADDY_DOMAIN:-app.example.com}
     depends_on:
       app:
+        # Avoid routing public traffic to a container that has not passed its
+        # internal health check yet.
         condition: service_healthy
     security_opt:
       - no-new-privileges:true

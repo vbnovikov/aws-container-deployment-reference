@@ -1,5 +1,6 @@
 resource "aws_iam_openid_connect_provider" "github" {
-  url             = "https://token.actions.githubusercontent.com"
+  url = "https://token.actions.githubusercontent.com"
+  # GitHub Actions presents this audience when requesting AWS credentials.
   client_id_list  = ["sts.amazonaws.com"]
   thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1"]
 
@@ -41,6 +42,8 @@ resource "aws_iam_role" "github_deploy" {
 
 data "aws_iam_policy_document" "github_deploy" {
   statement {
+    # ECR authorization tokens are account-level by AWS API design; repository
+    # access is narrowed in the statements that perform image operations.
     sid       = "GetEcrAuthorizationToken"
     effect    = "Allow"
     actions   = ["ecr:GetAuthorizationToken"]
@@ -70,12 +73,15 @@ data "aws_iam_policy_document" "github_deploy" {
       "ssm:SendCommand"
     ]
     resources = [
+      # The role can invoke only the stock shell document and this EC2 target.
       "arn:aws:ssm:${var.aws_region}:*:document/AWS-RunShellScript",
       aws_instance.app.arn
     ]
   }
 
   statement {
+    # AWS does not support resource-level scoping for this polling API, so the
+    # role gets read-only command status access instead of broader SSM actions.
     sid    = "ReadCommandStatus"
     effect = "Allow"
     actions = [
@@ -116,12 +122,15 @@ resource "aws_iam_role" "app_host" {
 }
 
 resource "aws_iam_role_policy_attachment" "app_host_ssm" {
-  role       = aws_iam_role.app_host.name
+  role = aws_iam_role.app_host.name
+  # Managed instance access is the replacement for SSH in this reference.
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
 data "aws_iam_policy_document" "app_host_runtime" {
   statement {
+    # The host needs a registry login to pull private images, but image write
+    # permissions remain only with the CI/CD role.
     sid       = "GetEcrAuthorizationToken"
     effect    = "Allow"
     actions   = ["ecr:GetAuthorizationToken"]
@@ -148,6 +157,7 @@ data "aws_iam_policy_document" "app_host_runtime" {
       "ssm:GetParametersByPath"
     ]
     resources = [
+      # Runtime config is intentionally scoped to one application prefix.
       "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter${local.ssm_prefix}/*"
     ]
   }

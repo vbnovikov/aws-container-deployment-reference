@@ -1,8 +1,12 @@
 resource "aws_ecr_repository" "web" {
-  name                 = local.ecr_repository_name
+  name = local.ecr_repository_name
+  # Immutable tags force the deployment workflow to create a new image for each
+  # Git SHA instead of silently moving an existing release pointer.
   image_tag_mutability = "IMMUTABLE"
 
   image_scanning_configuration {
+    # Scan findings are advisory here; production pipelines can add a policy
+    # gate without changing the image publishing shape.
     scan_on_push = true
   }
 
@@ -16,6 +20,8 @@ resource "aws_ecr_repository" "web" {
 resource "aws_ecr_lifecycle_policy" "web" {
   repository = aws_ecr_repository.web.name
 
+  # Keep rollback candidates without letting a small reference account grow an
+  # unbounded image store.
   policy = jsonencode({
     rules = [
       {

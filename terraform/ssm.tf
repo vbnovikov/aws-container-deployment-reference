@@ -7,6 +7,8 @@ resource "aws_ssm_parameter" "database_url" {
   value = "replace-me"
 
   lifecycle {
+    # Terraform establishes the parameter name and IAM surface, while operators
+    # can rotate the secret value without fighting future applies.
     ignore_changes = [value]
   }
 
@@ -19,6 +21,8 @@ resource "aws_ssm_parameter" "api_key" {
   value = "replace-me"
 
   lifecycle {
+    # Keep placeholder values out of drift correction; real values are managed
+    # through an operational secret rotation path.
     ignore_changes = [value]
   }
 
