@@ -1,0 +1,189 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_ACCOUNT_ID: "123456789012"
+  AWS_REGION: ca-central-1
+  AWS_ROLE_TO_ASSUME: arn:aws:iam::123456789012:role/demo-app-github-deploy
+  CADDY_DOMAIN: app.example.com
+  EC2_INSTANCE_TAG: demo-app-prod
+  ECR_REPOSITORY: demo-app/web
+
+jobs:
+  deploy:
+    name: Build and deploy digest-pinned image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Require main branch
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "Deployments are restricted to the main branch" >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Log in to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Check whether the image already exists
+        id: image_exists
+        run: |
+          set -euo pipefail
+          if aws ecr describe-images \
+            --repository-name "${ECR_REPOSITORY}" \
+            --image-ids "imageTag=${GITHUB_SHA}" \
+            --region "${AWS_REGION}" >/dev/null 2>&1; then
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "exists=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build and push image
+        if: steps.image_exists.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          image_tag="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${GITHUB_SHA}"
+          docker build --pull -t "${image_tag}" ./app
+          docker push "${image_tag}"
+
+      - name: Resolve immutable image reference
+        id: image
+        run: |
+          set -euo pipefail
+          digest="$(AWS_REGION="${AWS_REGION}" scripts/resolve-ecr-image.sh "${ECR_REPOSITORY}" "${GITHUB_SHA}")"
+          image_ref="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}@${digest}"
+
+          if [[ ! "${digest}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Could not resolve a valid image digest" >&2
+            exit 1
+          fi
+
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+          echo "image_ref=${image_ref}" >> "${GITHUB_OUTPUT}"
+
+      - name: Deploy through AWS Systems Manager
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+
+          for file in deploy/compose.yml deploy/Caddyfile deploy/deploy-app.sh deploy/render-env.sh; do
+            [[ -f "${file}" ]] || {
+              echo "Missing deployment artifact: ${file}" >&2
+              exit 1
+            }
+          done
+
+          compose_b64="$(base64 -w 0 deploy/compose.yml)"
+          caddy_b64="$(base64 -w 0 deploy/Caddyfile)"
+          deploy_b64="$(base64 -w 0 deploy/deploy-app.sh)"
+          render_b64="$(base64 -w 0 deploy/render-env.sh)"
+
+          commands_json="$(
+            jq -nc \
+              --arg compose "${compose_b64}" \
+              --arg caddy "${caddy_b64}" \
+              --arg deploy "${deploy_b64}" \
+              --arg render "${render_b64}" \
+              --arg account_id "${AWS_ACCOUNT_ID}" \
+              --arg region "${AWS_REGION}" \
+              --arg repository "${ECR_REPOSITORY}" \
+              --arg domain "${CADDY_DOMAIN}" \
+              --arg image "${IMAGE_REF}" \
+              '[
+                "set -euo pipefail",
+                "install -d -m 0755 -o root -g root /opt/demo-app /opt/demo-app/deploy /opt/demo-app/releases",
+                ("printf %s " + ($compose | @sh) + " | base64 -d > /opt/demo-app/deploy/compose.yml"),
+                ("printf %s " + ($caddy | @sh) + " | base64 -d > /opt/demo-app/deploy/Caddyfile"),
+                ("printf %s " + ($deploy | @sh) + " | base64 -d > /opt/demo-app/deploy/deploy-app.sh"),
+                ("printf %s " + ($render | @sh) + " | base64 -d > /opt/demo-app/deploy/render-env.sh"),
+                "chown root:root /opt/demo-app/deploy/compose.yml /opt/demo-app/deploy/Caddyfile /opt/demo-app/deploy/deploy-app.sh /opt/demo-app/deploy/render-env.sh",
+                "chmod 0644 /opt/demo-app/deploy/compose.yml /opt/demo-app/deploy/Caddyfile",
+                "chmod 0755 /opt/demo-app/deploy/deploy-app.sh /opt/demo-app/deploy/render-env.sh",
+                ("AWS_ACCOUNT_ID=" + ($account_id | @sh) + " AWS_REGION=" + ($region | @sh) + " ECR_REPOSITORY=" + ($repository | @sh) + " CADDY_DOMAIN=" + ($domain | @sh) + " /opt/demo-app/deploy/deploy-app.sh " + ($image | @sh))
+              ]'
+          )"
+
+          parameters_json="$(jq -nc --argjson commands "${commands_json}" '{commands: $commands, executionTimeout: ["900"]}')"
+
+          command_response="$(
+            aws ssm send-command \
+              --document-name "AWS-RunShellScript" \
+              --comment "Deploy demo-app digest-pinned container image" \
+              --targets "Key=tag:Name,Values=${EC2_INSTANCE_TAG}" \
+              --parameters "${parameters_json}" \
+              --region "${AWS_REGION}" \
+              --output json
+          )"
+
+          command_id="$(jq -r '.Command.CommandId' <<< "${command_response}")"
+          target_count="$(jq -r '.Command.TargetCount // 0' <<< "${command_response}")"
+
+          if [[ -z "${command_id}" || "${command_id}" == "null" ]]; then
+            echo "SSM did not return a command ID" >&2
+            exit 1
+          fi
+
+          if [[ "${target_count}" == "0" ]]; then
+            echo "SSM command matched no instances for tag Name=${EC2_INSTANCE_TAG}" >&2
+            exit 1
+          fi
+
+          deadline=$((SECONDS + 900))
+          status="Pending"
+
+          while (( SECONDS < deadline )); do
+            status="$(
+              aws ssm list-command-invocations \
+                --command-id "${command_id}" \
+                --details \
+                --region "${AWS_REGION}" \
+                --query "CommandInvocations[0].Status" \
+                --output text
+            )"
+
+            case "${status}" in
+              Success)
+                aws ssm list-command-invocations \
+                  --command-id "${command_id}" \
+                  --details \
+                  --region "${AWS_REGION}" \
+                  --query "CommandInvocations[0].CommandPlugins[0].Output" \
+                  --output text
+                exit 0
+                ;;
+              Failed|Cancelled|TimedOut|Cancelling)
+                aws ssm list-command-invocations \
+                  --command-id "${command_id}" \
+                  --details \
+                  --region "${AWS_REGION}" \
+                  --output json
+                exit 1
+                ;;
+              *)
+                sleep 10
+                ;;
+            esac
+          done
+
+          echo "Timed out waiting for SSM command ${command_id}; last status was ${status}" >&2
+          exit 1
